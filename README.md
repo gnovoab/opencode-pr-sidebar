@@ -98,3 +98,7 @@ If the branch has no open pull request, the card shows `No active pull request`.
 A merged or closed pull request is cleared on the next successful refresh and is
 never shown as historical activity. A failed first lookup shows a short error, and
 a failed refresh keeps the last good data marked `STALE`.
+
+Fork-based pull requests are supported when the local branch tracks its fork
+remote: the card matches the PR head repository to that tracking remote while
+excluding unrelated cross-repository PRs.

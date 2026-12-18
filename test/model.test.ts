@@ -8,6 +8,7 @@ import {
 	countsQuery,
 	createMonitor,
 	detectRepo,
+	detectTrackedRepository,
 	type Execute,
 	errorKind,
 	fetchActivePR,
@@ -19,6 +20,7 @@ import {
 	type Monitor,
 	openBrowser,
 	parseCounts,
+	parseGitHubRemoteRepo,
 	parsePRList,
 	parsePRView,
 	type RunOptions,
@@ -146,12 +148,14 @@ test("parsePRList accepts only open PRs from the current repository and branch",
 			number: 4,
 			url: "https://github.com/owner/repo/pull/4",
 			isCrossRepository: true,
+			headRepository: { nameWithOwner: "fork/repo" },
 		},
 		{
 			...prViewBase,
 			number: 5,
 			url: "https://github.com/owner/repo/pull/5",
-			headRepository: { nameWithOwner: "fork/repo" },
+			isCrossRepository: true,
+			headRepository: { nameWithOwner: "other/repo" },
 		},
 		{
 			...prViewBase,
@@ -162,6 +166,21 @@ test("parsePRList accepts only open PRs from the current repository and branch",
 		},
 	];
 	assert.equal(parsePRList(JSON.stringify(entries), "feature")?.number, 6);
+	const forkEntry = entries[3];
+	assert.ok(forkEntry);
+	assert.equal(parsePRList(JSON.stringify([forkEntry]), "feature"), null);
+	assert.equal(parsePRList(JSON.stringify([forkEntry]), "feature", "fork/repo")?.number, 4);
+	assert.equal(parsePRList(JSON.stringify([forkEntry]), "feature", "FORK/REPO")?.number, 4);
+	assert.equal(parsePRList(JSON.stringify([forkEntry]), "feature", "other/repo"), null);
+	assert.equal(
+		parsePRList(
+			JSON.stringify([{ ...prViewBase, isCrossRepository: true }]),
+			"feature",
+			"owner/repo",
+		),
+		null,
+		"mismatched cross-repository flag must not match",
+	);
 });
 
 test("parsePRList rejects malformed responses", () => {
@@ -282,6 +301,53 @@ test("detectRepo resolves this repository and rejects non-repositories", async (
 	assert.ok(here?.branch);
 	const missing = await detectRepo("/tmp", signal);
 	assert.equal(missing, null);
+});
+
+test("parseGitHubRemoteRepo parses common remote URL shapes", () => {
+	const cases: [string, string | null][] = [
+		["https://github.com/owner/repo.git", "owner/repo"],
+		["https://github.com/owner/repo", "owner/repo"],
+		["git@github.com:owner/repo.git", "owner/repo"],
+		["ssh://git@github.com/owner/repo.git", "owner/repo"],
+		["git+ssh://git@github.com/owner/repo.git", "owner/repo"],
+		["/local/path/repo", null],
+		["not a url", null],
+		["https://github.com/owner/repo/extra", null],
+		["", null],
+	];
+	for (const [input, expected] of cases) {
+		assert.equal(parseGitHubRemoteRepo(input), expected, input);
+	}
+});
+
+test("detectTrackedRepository resolves the branch tracking remote repository", async () => {
+	const signal = new AbortController().signal;
+	const config = [
+		"branch.feature.remote upstream",
+		"branch.other.remote origin",
+		"remote.origin.url https://github.com/fork/repo.git",
+		"remote.upstream.url git@github.com:owner/repo.git",
+	].join("\n");
+	const execute: Execute = async (file, args) => {
+		assert.equal(file, "git");
+		assert.deepEqual(args.slice(0, 2), ["config", "--get-regexp"]);
+		return config;
+	};
+	assert.equal(await detectTrackedRepository("/repo", "feature", signal, execute), "owner/repo");
+	assert.equal(await detectTrackedRepository("/repo", "other", signal, execute), "fork/repo");
+	assert.equal(await detectTrackedRepository("/repo", "missing", signal, execute), null);
+	assert.equal(
+		await detectTrackedRepository("/repo", "feature", signal, (async () => {
+			throw new Error("no matching config");
+		}) as Execute),
+		null,
+	);
+	const localTracking =
+		"branch.feature.remote .\nremote.origin.url https://github.com/fork/repo.git";
+	assert.equal(
+		await detectTrackedRepository("/repo", "feature", signal, async () => localTracking),
+		null,
+	);
 });
 
 test("errorKind classifies lookup failures", () => {
@@ -487,6 +553,7 @@ type MonitorHarness = {
 	setBranch: (branch: string) => void;
 	setFailure: (failure: unknown) => void;
 	setList: (entries: unknown[]) => void;
+	setTrackedRepo: (repo: string | null) => void;
 	setClock: (value: number) => void;
 	flush: () => Promise<void>;
 };
@@ -496,6 +563,7 @@ function setupMonitor(): MonitorHarness {
 	let branch = "feature";
 	let failure: unknown;
 	let list: unknown[] = [monitorBase];
+	let trackedRepo: string | null = null;
 	let ghCalls = 0;
 	const states: Snapshot[] = [];
 	const pending: {
@@ -510,6 +578,11 @@ function setupMonitor(): MonitorHarness {
 		now: () => clock,
 		execute: (async (file: string, args: string[]) => {
 			if (file === "git") {
+				if (args[0] === "config") {
+					return trackedRepo
+						? `branch.${branch}.remote origin\nremote.origin.url https://github.com/${trackedRepo}.git\n`
+						: "";
+				}
 				return "/repo\nfeature\n".replace("feature", branch);
 			}
 			ghCalls++;
@@ -542,6 +615,9 @@ function setupMonitor(): MonitorHarness {
 		},
 		setList: (value: unknown[]) => {
 			list = value;
+		},
+		setTrackedRepo: (value: string | null) => {
+			trackedRepo = value;
 		},
 		setClock: (value: number) => {
 			clock = value;
@@ -621,6 +697,45 @@ test("monitor excludes historical, mismatched, and fork-origin PRs without count
 		assert.equal(harness.ghCalls, 1, "must not fetch counts for an excluded PR");
 		harness.monitor.stop();
 	}
+});
+
+test("monitor displays fork-origin active PR when branch tracks that fork remote", async () => {
+	const harness = setupMonitor();
+	harness.setTrackedRepo("fork/repo");
+	harness.setList([
+		{
+			...monitorBase,
+			isCrossRepository: true,
+			headRepository: { nameWithOwner: "fork/repo" },
+		},
+	]);
+	harness.monitor.tick();
+	await harness.flush();
+	await harness.flush();
+	assert.equal(state(harness).pr?.number, 42);
+	assert.equal(state(harness).error, "");
+	assert.equal(harness.ghCalls, 2, "approved fork PR still fetches its counts");
+	harness.monitor.stop();
+});
+
+test("monitor excludes fork-origin PR when branch tracks a different remote", async () => {
+	const harness = setupMonitor();
+	harness.setTrackedRepo("owner/repo");
+	harness.setList([
+		{
+			...monitorBase,
+			isCrossRepository: true,
+			headRepository: { nameWithOwner: "fork/repo" },
+		},
+	]);
+	harness.monitor.tick();
+	await harness.flush();
+	await harness.flush();
+	assert.equal(state(harness).pr, null);
+	assert.equal(state(harness).error, "");
+	assert.ok(state(harness).fetchedAt > 0);
+	assert.equal(harness.ghCalls, 1, "must not fetch counts for an unrelated fork PR");
+	harness.monitor.stop();
 });
 
 test("monitor clears an active PR after merge or close and refresh cannot restore it", async () => {

@@ -79,6 +79,89 @@ export async function detectRepo(directory, signal, execute = run) {
         return null;
     }
 }
+export function parseGitHubRemoteRepo(url) {
+    const value = url.trim();
+    if (!value) {
+        return null;
+    }
+    let path = "";
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) {
+        try {
+            path = new URL(value).pathname;
+        }
+        catch {
+            return null;
+        }
+    }
+    else {
+        const match = /^(?:[^@/]+@)?[^:/]+:(.+)$/.exec(value);
+        if (!match?.[1]) {
+            return null;
+        }
+        path = match[1];
+    }
+    const normalized = path.replace(/^\/+/, "").replace(/\/+$/, "");
+    const parts = normalized.split("/");
+    if (parts.length !== 2) {
+        return null;
+    }
+    const owner = parts[0];
+    if (!owner) {
+        return null;
+    }
+    const repo = parts[1]?.replace(/\.git$/, "");
+    if (!repo) {
+        return null;
+    }
+    return `${owner}/${repo}`;
+}
+function sameRepoName(left, right) {
+    return left.toLowerCase() === right.toLowerCase();
+}
+function parseConfigEntry(line) {
+    const space = line.indexOf(" ");
+    if (space < 1) {
+        return null;
+    }
+    return { key: line.slice(0, space), value: line.slice(space + 1).trim() };
+}
+function parseTrackedRepositoryConfig(output, branch) {
+    const remotes = new Map();
+    let branchRemote = "";
+    for (const line of output.split("\n")) {
+        const entry = parseConfigEntry(line);
+        if (!entry) {
+            continue;
+        }
+        if (entry.key === `branch.${branch}.remote`) {
+            branchRemote = entry.value;
+        }
+        const remote = /^remote\.(.+)\.url$/.exec(entry.key);
+        if (remote?.[1] && !remotes.has(remote[1])) {
+            remotes.set(remote[1], entry.value);
+        }
+    }
+    if (!branchRemote) {
+        return null;
+    }
+    if (branchRemote === ".") {
+        return null;
+    }
+    const url = remotes.get(branchRemote);
+    if (!url) {
+        return null;
+    }
+    return parseGitHubRemoteRepo(url);
+}
+export async function detectTrackedRepository(directory, branch, signal, execute = run) {
+    try {
+        const out = await execute("git", ["config", "--get-regexp", "^(branch\\..*\\.remote|remote\\..*\\.url)$"], { cwd: directory, signal });
+        return parseTrackedRepositoryConfig(out, branch);
+    }
+    catch {
+        return null;
+    }
+}
 export async function fetchActivePR(directory, branch, signal, execute = run) {
     return execute("gh", ["pr", "list", "--state", "open", "--head", branch, "--json", PR_LIST_FIELDS], { cwd: directory, signal });
 }
@@ -218,8 +301,11 @@ export function parsePRView(text) {
     }
     return parsePRData(data);
 }
-function isMatchingActivePR(entry, branch) {
-    if (entry.state !== "OPEN" || entry.isCrossRepository !== false || entry.headRefName !== branch) {
+function isMatchingActivePR(entry, branch, trackedHeadRepository) {
+    if (entry.state !== "OPEN" || entry.headRefName !== branch) {
+        return false;
+    }
+    if (entry.isCrossRepository !== true && entry.isCrossRepository !== false) {
         return false;
     }
     if (typeof entry.url !== "string") {
@@ -232,10 +318,19 @@ function isMatchingActivePR(entry, branch) {
     catch {
         return false;
     }
+    const baseRepository = `${parts.owner}/${parts.repo}`;
     const headRepository = entry.headRepository;
-    return (isRecord(headRepository) && headRepository.nameWithOwner === `${parts.owner}/${parts.repo}`);
+    if (!isRecord(headRepository) || typeof headRepository.nameWithOwner !== "string") {
+        return false;
+    }
+    const headRepo = headRepository.nameWithOwner;
+    if (entry.isCrossRepository !== !sameRepoName(headRepo, baseRepository)) {
+        return false;
+    }
+    const expectedHeadRepository = trackedHeadRepository || baseRepository;
+    return sameRepoName(headRepo, expectedHeadRepository);
 }
-export function parsePRList(text, branch) {
+export function parsePRList(text, branch, trackedHeadRepository = null) {
     let data;
     try {
         data = JSON.parse(text);
@@ -248,7 +343,7 @@ export function parsePRList(text, branch) {
     }
     for (const item of data) {
         const entry = asRecord(item, "Invalid PR response");
-        if (isMatchingActivePR(entry, branch)) {
+        if (isMatchingActivePR(entry, branch, trackedHeadRepository)) {
             return parsePRData(entry);
         }
     }
@@ -592,11 +687,14 @@ export function createMonitor({ directory, publish, execute = run, now = Date.no
         lastFetchAt = now();
         emit({ loading: true });
         try {
-            const listText = await fetchActivePR(cwd, repo.branch, abort.signal, execute);
+            const [listText, trackedHeadRepository] = await Promise.all([
+                fetchActivePR(cwd, repo.branch, abort.signal, execute),
+                detectTrackedRepository(cwd, repo.branch, abort.signal, execute),
+            ]);
             if (isStale(expected, cwd, abort.signal)) {
                 return;
             }
-            const parsed = parsePRList(listText, repo.branch);
+            const parsed = parsePRList(listText, repo.branch, trackedHeadRepository);
             if (!parsed) {
                 emit({ pr: null, error: "", fetchedAt: now() });
                 return;

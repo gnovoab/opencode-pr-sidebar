@@ -7,14 +7,18 @@ Gives anyone working on a GitHub-backed branch immediate, trustworthy visibility
 ## Requirements
 
 ### Requirement: Show active pull request for current branch
-The system SHALL detect the working directory's current branch and display only its active open or draft pull request in a single sidebar card. It SHALL use an explicit open-only branch lookup and validate that the pull request's head branch and head repository match the current repository and branch, excluding fork-origin or unrelated pull requests.
+The system SHALL detect the working directory's current branch and display only its active open or draft pull request in a single sidebar card. It SHALL use an explicit open-only branch lookup and validate that the pull request's head branch matches the current branch and that its head repository matches the branch's tracking remote repository (falling back to the pull request's base repository when no tracking remote is configured). This preserves fork-based PRs from a fork checkout while excluding unrelated or cross-repository matches.
 
 #### Scenario: Branch with an open or draft pull request
 - **WHEN** the working directory is on a branch with an open or draft pull request in the current repository
 - **THEN** the card shows that pull request's number, title, URL, head branch, and base branch.
 
+#### Scenario: Fork checkout with upstream pull request
+- **WHEN** the local branch tracks a fork remote and its open pull request's head repository matches that fork
+- **THEN** the card shows that pull request even when the PR targets an upstream base repository.
+
 #### Scenario: Historical or unrelated pull requests excluded
-- **WHEN** the branch's only pull request is merged or closed, or the lookup returns a fork-origin or unrelated pull request
+- **WHEN** the branch's only pull request is merged or closed, or the lookup returns a pull request whose head repository does not match the branch's tracking remote or base repository
 - **THEN** the system does not display that pull request.
 
 #### Scenario: Branch switch updates card

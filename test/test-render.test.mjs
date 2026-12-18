@@ -54,7 +54,13 @@ const COUNTS = {
 	},
 };
 
-function setupWorktree({ repo = "git", branch = "feature", gh = "ok", pr = {} } = {}) {
+function setupWorktree({
+	repo = "git",
+	branch = "feature",
+	gh = "ok",
+	pr = {},
+	trackedRepo = null,
+} = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pr-sidebar-"));
 	const bin = join(dir, "bin");
 	const repoDir = join(dir, "repo");
@@ -66,6 +72,18 @@ function setupWorktree({ repo = "git", branch = "feature", gh = "ok", pr = {} } 
 		writeFileSync(join(repoDir, "f.txt"), "hi\n");
 		execFileSync("git", ["-C", repoDir, "add", "."]);
 		execFileSync("git", ["-C", repoDir, "commit", "-qm", "init"]);
+		if (trackedRepo) {
+			execFileSync("git", [
+				"-C",
+				repoDir,
+				"remote",
+				"add",
+				"origin",
+				`https://github.com/${trackedRepo}.git`,
+			]);
+			const actualBranch = branch === "detached" ? "feature" : branch;
+			execFileSync("git", ["-C", repoDir, "config", `branch.${actualBranch}.remote`, "origin"]);
+		}
 		if (branch === "detached") {
 			execFileSync("git", ["-C", repoDir, "checkout", "-q", "--detach", "HEAD"]);
 		}
@@ -761,13 +779,50 @@ test("sidebar card excludes historical merged and closed PRs", async () => {
 	}
 });
 
-test("sidebar card excludes fork-origin PRs", async () => {
+test("sidebar card excludes fork-origin PRs when no matching remote is tracked", async () => {
 	await runCase(
 		{ pr: { isCrossRepository: true, headRepository: { nameWithOwner: "fork/repo" } } },
 		async (setup, { dir }) => {
 			const frame = await pollFor(setup, (text) => text.includes("No active pull request"));
 			assert.ok(frame.includes("No active pull request"));
-			assert.ok(!frame.includes("#42"), "must not show a fork-origin PR");
+			assert.ok(!frame.includes("#42"), "must not show an unrelated fork-origin PR");
+			assert.ok(!ghCalls(dir).some((line) => line.includes("graphql")));
+		},
+	);
+});
+
+test("sidebar card displays a fork-origin PR when the branch tracks that fork remote", async () => {
+	await runCase(
+		{
+			trackedRepo: "fork/repo",
+			pr: { isCrossRepository: true, headRepository: { nameWithOwner: "fork/repo" } },
+		},
+		async (setup) => {
+			const frame = await pollFor(setup, (text) => text.includes("Example smoke PR"));
+			for (const expected of [
+				"#42",
+				"Open",
+				"Review: Approved",
+				"Ready to merge",
+				"Checks: 1 passed / 1 failed / 0 pending",
+				"1 unresolved / 4 total",
+			]) {
+				assert.ok(frame.includes(expected), `missing ${JSON.stringify(expected)}`);
+			}
+		},
+	);
+});
+
+test("sidebar card excludes a fork-origin PR when the branch tracks a different remote", async () => {
+	await runCase(
+		{
+			trackedRepo: "owner/repo",
+			pr: { isCrossRepository: true, headRepository: { nameWithOwner: "fork/repo" } },
+		},
+		async (setup, { dir }) => {
+			const frame = await pollFor(setup, (text) => text.includes("No active pull request"));
+			assert.ok(frame.includes("No active pull request"));
+			assert.ok(!frame.includes("#42"), "must not show another fork's PR");
 			assert.ok(!ghCalls(dir).some((line) => line.includes("graphql")));
 		},
 	);
