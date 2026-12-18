@@ -12,7 +12,7 @@ const MERGE_STATE_STATUSES = [
     "UNSTABLE",
 ];
 const MERGEABLE_STATES = ["MERGEABLE", "CONFLICTING", "UNKNOWN"];
-export const PR_VIEW_FIELDS = [
+export const PR_LIST_FIELDS = [
     "url",
     "number",
     "title",
@@ -28,6 +28,8 @@ export const PR_VIEW_FIELDS = [
     "reviewDecision",
     "statusCheckRollup",
     "updatedAt",
+    "isCrossRepository",
+    "headRepository",
 ].join(",");
 // --- subprocess execution ---
 const REPO_ENV_KEYS = [
@@ -77,8 +79,8 @@ export async function detectRepo(directory, signal, execute = run) {
         return null;
     }
 }
-export async function fetchPRView(directory, signal, execute = run) {
-    return execute("gh", ["pr", "view", "--json", PR_VIEW_FIELDS], { cwd: directory, signal });
+export async function fetchActivePR(directory, branch, signal, execute = run) {
+    return execute("gh", ["pr", "list", "--state", "open", "--head", branch, "--json", PR_LIST_FIELDS], { cwd: directory, signal });
 }
 export function countsQuery(ref) {
     if (!Number.isInteger(ref.number) || ref.number < 1) {
@@ -156,14 +158,7 @@ function asPositiveInt(value, label) {
     }
     return value;
 }
-export function parsePRView(text) {
-    let data;
-    try {
-        data = JSON.parse(text);
-    }
-    catch {
-        throw new Error("Invalid PR response: not JSON");
-    }
+function parsePRData(data) {
     if (!isRecord(data)) {
         throw new Error("Invalid PR response");
     }
@@ -212,6 +207,52 @@ export function parsePRView(text) {
         reviewDecision: oneOf(data.reviewDecision, REVIEW_DECISIONS, ""),
         statusCheckRollup: rollup,
     };
+}
+export function parsePRView(text) {
+    let data;
+    try {
+        data = JSON.parse(text);
+    }
+    catch {
+        throw new Error("Invalid PR response: not JSON");
+    }
+    return parsePRData(data);
+}
+function isMatchingActivePR(entry, branch) {
+    if (entry.state !== "OPEN" || entry.isCrossRepository !== false || entry.headRefName !== branch) {
+        return false;
+    }
+    if (typeof entry.url !== "string") {
+        return false;
+    }
+    let parts;
+    try {
+        parts = splitPRUrl(entry.url);
+    }
+    catch {
+        return false;
+    }
+    const headRepository = entry.headRepository;
+    return (isRecord(headRepository) && headRepository.nameWithOwner === `${parts.owner}/${parts.repo}`);
+}
+export function parsePRList(text, branch) {
+    let data;
+    try {
+        data = JSON.parse(text);
+    }
+    catch {
+        throw new Error("Invalid PR response: not JSON");
+    }
+    if (!Array.isArray(data)) {
+        throw new Error("Invalid PR response: not list");
+    }
+    for (const item of data) {
+        const entry = asRecord(item, "Invalid PR response");
+        if (isMatchingActivePR(entry, branch)) {
+            return parsePRData(entry);
+        }
+    }
+    return null;
 }
 export function parseCounts(text) {
     let data;
@@ -551,12 +592,12 @@ export function createMonitor({ directory, publish, execute = run, now = Date.no
         lastFetchAt = now();
         emit({ loading: true });
         try {
-            const viewText = await fetchPRView(cwd, abort.signal, execute);
+            const listText = await fetchActivePR(cwd, repo.branch, abort.signal, execute);
             if (isStale(expected, cwd, abort.signal)) {
                 return;
             }
-            const parsed = parsePRView(viewText);
-            if (parsed.headRefName !== repo.branch) {
+            const parsed = parsePRList(listText, repo.branch);
+            if (!parsed) {
                 emit({ pr: null, error: "", fetchedAt: now() });
                 return;
             }

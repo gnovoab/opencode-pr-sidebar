@@ -10,8 +10,8 @@ import {
 	detectRepo,
 	type Execute,
 	errorKind,
+	fetchActivePR,
 	fetchCounts,
-	fetchPRView,
 	lifecycleOf,
 	MERGE_TONE,
 	type MergeLine,
@@ -19,6 +19,7 @@ import {
 	type Monitor,
 	openBrowser,
 	parseCounts,
+	parsePRList,
 	parsePRView,
 	type RunOptions,
 	run,
@@ -90,6 +91,8 @@ const prViewBase = {
 	mergeable: "MERGEABLE",
 	reviewDecision: "APPROVED",
 	statusCheckRollup: [],
+	isCrossRepository: false,
+	headRepository: { nameWithOwner: "owner/repo" },
 };
 
 test("parsePRView accepts a valid payload and normalizes lenient fields", () => {
@@ -125,6 +128,54 @@ test("parsePRView rejects malformed payloads", () => {
 				...prViewBase,
 				url: "https://github.com/owner/repo/pull/43",
 			}),
+		),
+	);
+});
+
+test("parsePRList accepts only open PRs from the current repository and branch", () => {
+	assert.equal(parsePRList("[]", "feature"), null);
+	const draft = parsePRList(JSON.stringify([{ ...prViewBase, isDraft: true }]), "feature");
+	assert.equal(draft?.isDraft, true);
+	assert.equal(draft?.state, "OPEN");
+	const entries = [
+		{ ...prViewBase, number: 1, url: "https://github.com/owner/repo/pull/1", state: "MERGED" },
+		{ ...prViewBase, number: 2, url: "https://github.com/owner/repo/pull/2", state: "CLOSED" },
+		{ ...prViewBase, number: 3, url: "https://github.com/owner/repo/pull/3", headRefName: "other" },
+		{
+			...prViewBase,
+			number: 4,
+			url: "https://github.com/owner/repo/pull/4",
+			isCrossRepository: true,
+		},
+		{
+			...prViewBase,
+			number: 5,
+			url: "https://github.com/owner/repo/pull/5",
+			headRepository: { nameWithOwner: "fork/repo" },
+		},
+		{
+			...prViewBase,
+			number: 6,
+			url: "https://github.com/owner/repo/pull/6",
+			isCrossRepository: false,
+			headRepository: { nameWithOwner: "owner/repo" },
+		},
+	];
+	assert.equal(parsePRList(JSON.stringify(entries), "feature")?.number, 6);
+});
+
+test("parsePRList rejects malformed responses", () => {
+	assert.throws(() => parsePRList("not json", "feature"));
+	assert.throws(() => parsePRList(JSON.stringify({}), "feature"));
+	assert.throws(() =>
+		parsePRList(
+			JSON.stringify([
+				{
+					...prViewBase,
+					number: 0,
+				},
+			]),
+			"feature",
 		),
 	);
 });
@@ -201,19 +252,22 @@ test("fetch helpers use the locked argv shapes", async () => {
 		return "{}";
 	};
 	const signal = new AbortController().signal;
-	await fetchPRView("/repo", signal, execute);
+	await fetchActivePR("/repo", "feature", signal, execute);
 	await fetchCounts({ owner: "o", repo: "r", number: 7 }, "/repo", signal, execute);
 	assert.equal(calls.length, 2);
-	const prView = calls[0];
+	const prList = calls[0];
 	const counts = calls[1];
-	assert.ok(prView && counts);
-	assert.deepEqual(prView, {
+	assert.ok(prList && counts);
+	assert.deepEqual(prList, {
 		file: "gh",
-		args: ["pr", "view", "--json", prView.args[3]],
+		args: ["pr", "list", "--state", "open", "--head", "feature", "--json", prList.args[7]],
 	});
-	const fields = prView.args[3];
+	const fields = prList.args[7];
 	assert.ok(fields);
 	assert.ok(fields.includes("statusCheckRollup"));
+	assert.ok(fields.includes("isCrossRepository"));
+	assert.ok(fields.includes("headRepository"));
+	assert.ok(!prList.args.includes("view"), "must not resolve historical PRs with pr view");
 	assert.equal(counts.file, "gh");
 	assert.ok(counts.args.includes("graphql"));
 	const query = counts.args[counts.args.length - 1];
@@ -404,7 +458,13 @@ const monitorBase = {
 	mergeable: "MERGEABLE",
 	reviewDecision: "",
 	statusCheckRollup: [],
+	isCrossRepository: false,
+	headRepository: { nameWithOwner: "owner/repo" },
 };
+
+function monitorList(entries: unknown[] = [monitorBase]) {
+	return JSON.stringify(entries);
+}
 
 function monitorCounts() {
 	return JSON.stringify({
@@ -426,6 +486,7 @@ type MonitorHarness = {
 	ghCalls: number;
 	setBranch: (branch: string) => void;
 	setFailure: (failure: unknown) => void;
+	setList: (entries: unknown[]) => void;
 	setClock: (value: number) => void;
 	flush: () => Promise<void>;
 };
@@ -434,6 +495,7 @@ function setupMonitor(): MonitorHarness {
 	let clock = 100_000;
 	let branch = "feature";
 	let failure: unknown;
+	let list: unknown[] = [monitorBase];
 	let ghCalls = 0;
 	const states: Snapshot[] = [];
 	const pending: {
@@ -462,7 +524,7 @@ function setupMonitor(): MonitorHarness {
 					pending.push({ resolve, reject });
 				});
 			}
-			return JSON.stringify(monitorBase);
+			return JSON.stringify(list);
 		}) as Execute,
 	});
 	const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -477,6 +539,9 @@ function setupMonitor(): MonitorHarness {
 		},
 		setFailure: (value: unknown) => {
 			failure = value;
+		},
+		setList: (value: unknown[]) => {
+			list = value;
 		},
 		setClock: (value: number) => {
 			clock = value;
@@ -513,7 +578,7 @@ test("monitor throttles GitHub, bypasses on force and activity", async () => {
 	harness.monitor.stop();
 });
 
-test("monitor retains stale data on errors and clears absent PRs", async () => {
+test("monitor retains stale data on errors and clears on a successful empty result", async () => {
 	const harness = setupMonitor();
 	harness.monitor.tick();
 	await harness.flush();
@@ -525,13 +590,113 @@ test("monitor retains stale data on errors and clears absent PRs", async () => {
 	await harness.flush();
 	assert.equal(state(harness).pr?.number, 42);
 	assert.equal(state(harness).error, "PR refresh failed");
-	harness.setFailure({ stderr: "no pull requests found for branch" });
+	harness.setFailure(undefined);
+	harness.setList([]);
 	harness.monitor.tick(true);
 	await harness.flush();
 	await harness.flush();
 	assert.equal(state(harness).pr, null);
 	assert.equal(state(harness).error, "");
+	assert.ok(state(harness).fetchedAt > 0);
 	harness.monitor.stop();
+});
+
+test("monitor excludes historical, mismatched, and fork-origin PRs without counts calls", async () => {
+	const excluded = [
+		[{ ...monitorBase, state: "MERGED" }],
+		[{ ...monitorBase, state: "CLOSED" }],
+		[{ ...monitorBase, headRefName: "other" }],
+		[{ ...monitorBase, isCrossRepository: true }],
+		[{ ...monitorBase, headRepository: { nameWithOwner: "fork/repo" } }],
+	];
+	for (const list of excluded) {
+		const harness = setupMonitor();
+		harness.setList(list);
+		harness.monitor.tick();
+		await harness.flush();
+		await harness.flush();
+		assert.equal(state(harness).pr, null);
+		assert.equal(state(harness).error, "");
+		assert.ok(state(harness).fetchedAt > 0, "successful empty lookup must still be recorded");
+		assert.equal(harness.ghCalls, 1, "must not fetch counts for an excluded PR");
+		harness.monitor.stop();
+	}
+});
+
+test("monitor clears an active PR after merge or close and refresh cannot restore it", async () => {
+	for (const terminal of ["MERGED", "CLOSED"]) {
+		const harness = setupMonitor();
+		harness.monitor.tick();
+		await harness.flush();
+		await harness.flush();
+		assert.equal(state(harness).pr?.number, 42);
+		const afterMerge = [{ ...monitorBase, state: terminal }];
+		harness.setList(afterMerge);
+		harness.monitor.tick(true);
+		await harness.flush();
+		await harness.flush();
+		assert.equal(state(harness).pr, null);
+		assert.equal(state(harness).error, "");
+		const callsAfterClear = harness.ghCalls;
+		harness.monitor.tick(true);
+		await harness.flush();
+		await harness.flush();
+		assert.equal(state(harness).pr, null, "manual refresh must not restore a historical PR");
+		assert.equal(harness.ghCalls, callsAfterClear + 1, "excluded PRs must not add counts calls");
+		harness.monitor.stop();
+	}
+});
+
+test("monitor clears previously displayed PR immediately on branch or worktree change", async () => {
+	for (const change of ["branch", "worktree"]) {
+		let cwd = "/repo-a";
+		let root = "/repo-a";
+		let branch = "feature";
+		let holdNext = false;
+		const states: Snapshot[] = [];
+		const waiting: { resolve: (value: string) => void }[] = [];
+		const monitor = createMonitor({
+			directory: () => cwd,
+			publish: (value) => {
+				states.push(value);
+			},
+			execute: (async (file: string, args: string[]) => {
+				if (file === "git") {
+					return `${root}\n${branch}\n`;
+				}
+				if (args.includes("graphql")) {
+					return monitorCounts();
+				}
+				if (holdNext) {
+					return new Promise<string>((resolve) => {
+						waiting.push({ resolve });
+					});
+				}
+				return monitorList();
+			}) as Execute,
+		});
+		const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+		monitor.tick();
+		await flush();
+		await flush();
+		const shown = states[states.length - 1];
+		assert.equal(shown?.pr?.number, 42);
+		holdNext = true;
+		if (change === "branch") {
+			branch = "next";
+		} else {
+			cwd = "/repo-b";
+			root = "/repo-b";
+		}
+		monitor.tick();
+		await flush();
+		await flush();
+		const cleared = states[states.length - 1];
+		assert.equal(cleared?.pr, null, `${change} change must clear the old PR immediately`);
+		assert.equal(cleared?.fetchedAt, 0);
+		assert.equal(cleared?.branch, change === "branch" ? "next" : "feature");
+		monitor.stop();
+	}
 });
 
 test("monitor maps error kinds to display strings", async () => {
@@ -602,7 +767,7 @@ test("monitor discards in-flight responses on branch change and stop", async () 
 		}
 		const pendingRequest = waiting[0];
 		assert.ok(pendingRequest);
-		pendingRequest.resolve(JSON.stringify(monitorBase));
+		pendingRequest.resolve(monitorList());
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		const last = states[states.length - 1];
@@ -784,7 +949,7 @@ test("disposing the monitor stops all polling work", async () => {
 			if (args.includes("graphql")) {
 				return monitorCounts();
 			}
-			return JSON.stringify(monitorBase);
+			return monitorList();
 		}) as Execute,
 	});
 	monitor.tick();

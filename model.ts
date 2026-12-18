@@ -50,7 +50,7 @@ export type PullRequest = {
 
 export type FetchErrorKind = "absent" | "cli-missing" | "auth" | "rate-limit" | "refresh-failed";
 
-export const PR_VIEW_FIELDS = [
+export const PR_LIST_FIELDS = [
 	"url",
 	"number",
 	"title",
@@ -66,6 +66,8 @@ export const PR_VIEW_FIELDS = [
 	"reviewDecision",
 	"statusCheckRollup",
 	"updatedAt",
+	"isCrossRepository",
+	"headRepository",
 ].join(",");
 
 // --- subprocess execution ---
@@ -145,12 +147,17 @@ export async function detectRepo(
 	}
 }
 
-export async function fetchPRView(
+export async function fetchActivePR(
 	directory: string,
+	branch: string,
 	signal: AbortSignal,
 	execute: Execute = run,
 ): Promise<string> {
-	return execute("gh", ["pr", "view", "--json", PR_VIEW_FIELDS], { cwd: directory, signal });
+	return execute(
+		"gh",
+		["pr", "list", "--state", "open", "--head", branch, "--json", PR_LIST_FIELDS],
+		{ cwd: directory, signal },
+	);
 }
 
 export function countsQuery(ref: PRRef): string {
@@ -253,15 +260,7 @@ function asPositiveInt(value: unknown, label: string): number {
 	return value;
 }
 
-export function parsePRView(
-	text: string,
-): Omit<PullRequest, "unresolvedThreads" | "totalComments"> {
-	let data: unknown;
-	try {
-		data = JSON.parse(text);
-	} catch {
-		throw new Error("Invalid PR response: not JSON");
-	}
+function parsePRData(data: unknown): Omit<PullRequest, "unresolvedThreads" | "totalComments"> {
 	if (!isRecord(data)) {
 		throw new Error("Invalid PR response");
 	}
@@ -310,6 +309,59 @@ export function parsePRView(
 		reviewDecision: oneOf(data.reviewDecision, REVIEW_DECISIONS, ""),
 		statusCheckRollup: rollup,
 	};
+}
+
+export function parsePRView(
+	text: string,
+): Omit<PullRequest, "unresolvedThreads" | "totalComments"> {
+	let data: unknown;
+	try {
+		data = JSON.parse(text);
+	} catch {
+		throw new Error("Invalid PR response: not JSON");
+	}
+	return parsePRData(data);
+}
+
+function isMatchingActivePR(entry: Record<string, unknown>, branch: string): boolean {
+	if (entry.state !== "OPEN" || entry.isCrossRepository !== false || entry.headRefName !== branch) {
+		return false;
+	}
+	if (typeof entry.url !== "string") {
+		return false;
+	}
+	let parts: PRRef;
+	try {
+		parts = splitPRUrl(entry.url);
+	} catch {
+		return false;
+	}
+	const headRepository = entry.headRepository;
+	return (
+		isRecord(headRepository) && headRepository.nameWithOwner === `${parts.owner}/${parts.repo}`
+	);
+}
+
+export function parsePRList(
+	text: string,
+	branch: string,
+): Omit<PullRequest, "unresolvedThreads" | "totalComments"> | null {
+	let data: unknown;
+	try {
+		data = JSON.parse(text);
+	} catch {
+		throw new Error("Invalid PR response: not JSON");
+	}
+	if (!Array.isArray(data)) {
+		throw new Error("Invalid PR response: not list");
+	}
+	for (const item of data) {
+		const entry = asRecord(item, "Invalid PR response");
+		if (isMatchingActivePR(entry, branch)) {
+			return parsePRData(entry);
+		}
+	}
+	return null;
 }
 
 export function parseCounts(text: string): {
@@ -728,12 +780,12 @@ export function createMonitor({
 		lastFetchAt = now();
 		emit({ loading: true });
 		try {
-			const viewText = await fetchPRView(cwd, abort.signal, execute);
+			const listText = await fetchActivePR(cwd, repo.branch, abort.signal, execute);
 			if (isStale(expected, cwd, abort.signal)) {
 				return;
 			}
-			const parsed = parsePRView(viewText);
-			if (parsed.headRefName !== repo.branch) {
+			const parsed = parsePRList(listText, repo.branch);
+			if (!parsed) {
 				emit({ pr: null, error: "", fetchedAt: now() });
 				return;
 			}
